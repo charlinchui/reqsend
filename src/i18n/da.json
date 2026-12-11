@@ -32,5 +32,19 @@
   "Hide pane": "Skjul panel",
   "Pane limit reached": "Maksimalt antal paneler",
   "Drop request here": "Slip anmodningen her",
-  "Rename collection": "Omdøb samling"
+  "Rename collection": "Omdøb samling",
+  "Connect": "Forbind",
+  "Disconnect": "Afbryd",
+  "Connected": "Forbundet",
+  "Connecting…": "Opretter forbindelse…",
+  "Disconnecting…": "Afbryder…",
+  "Disconnected": "Afbrudt",
+  "Messages": "Meddelelser",
+  "Message": "Meddelelse",
+  "Text": "Tekst",
+  "Hex": "Hex",
+  "Sent": "Sendt",
+  "Received": "Modtaget",
+  "Received · binary": "Modtaget · binær",
+  "Hexadecimal message": "Hexadecimal meddelelse"
 }

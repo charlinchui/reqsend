@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "websocket.h"
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -293,6 +294,14 @@ Backend::Backend(QString folder, std::unique_ptr<QNetworkAccessManager> transpor
     }
     groups = doc.array();
 }
+Backend::~Backend() {
+    // Wake every connection before waiting for its worker to finish.
+    for (auto *socket : sockets)
+        socket->disconnectSocket();
+    for (auto *socket : sockets)
+        socket->wait();
+}
+
 bool Backend::fail(QString reason) {
     message = reason;
     emit issueChanged();
@@ -530,13 +539,79 @@ void Backend::saveWorkspace(QVariantMap workspace, bool flush) {
     });
 }
 
+bool Backend::connectWebSocket(const QVariantMap &draft, const QString &tabId) {
+    if (sockets.contains(tabId) || active.contains(tabId))
+        return false;
+    const auto request = QJsonObject::fromVariantMap(draft);
+    const auto url = QUrl::fromEncoded(address(request), QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "ws" && url.scheme() != "wss"))
+        return fail(tr("Enter a complete ws:// or wss:// URL."));
+
+    QList<QByteArray> handshake;
+    QHttpHeaders validated;
+    for (const auto &entry : request["headers"].toArray()) {
+        const auto header = entry.toObject();
+        const auto key = str(header, "key");
+        const auto value = str(header, "value").toUtf8();
+        if (!token.match(key).hasMatch() || !validated.append(key.toLatin1(), value))
+            return fail(tr("Check the header names and values."));
+        // A trailing semicolon tells libcurl to send an explicitly empty header.
+        handshake.append(key.toLatin1() + (value.isEmpty() ? ";" : ": " + value));
+    }
+
+    auto *socket = new WebSocket(url.toEncoded(), handshake, this);
+    if (!socket->ready()) {
+        socket->deleteLater();
+        return fail(tr("Could not initialize the WebSocket connection."));
+    }
+    sockets.insert(tabId, socket);
+    connect(socket, &WebSocket::opened, this, [this, tabId] {
+        connectedSockets.insert(tabId);
+        emit webSocketState(tabId, QStringLiteral("connected"), {});
+    });
+    connect(socket, &WebSocket::message, this, [this, tabId](const QString &kind, const QString &value) {
+        emit webSocketMessage(tabId, kind, value);
+    });
+    connect(socket, &WebSocket::closed, this, [this, tabId](const QString &error) {
+        sockets.remove(tabId);
+        connectedSockets.remove(tabId);
+        emit webSocketState(tabId, QStringLiteral("disconnected"), error);
+    });
+    connect(socket, &QThread::finished, socket, &QObject::deleteLater);
+    emit webSocketState(tabId, QStringLiteral("connecting"), {});
+    socket->start();
+    return true;
+}
+
+bool Backend::sendWebSocket(const QString &tabId, const QString &message, bool binary) {
+    if (!connectedSockets.contains(tabId))
+        return fail(tr("Connect to a WebSocket before sending."));
+    auto bytes = message.toUtf8();
+    if (binary) {
+        static const QRegularExpression whitespace("[[:space:]]");
+        static const QRegularExpression hex("^(?:[0-9a-fA-F]{2})*$");
+        const auto compact = QString(message).remove(whitespace);
+        if (!hex.match(compact).hasMatch())
+            return fail(tr("Enter pairs of hexadecimal digits for a binary message."));
+        bytes = QByteArray::fromHex(compact.toLatin1());
+    }
+    if (!sockets.value(tabId)->send(std::move(bytes), binary))
+        return fail(tr("WebSocket send queue is full or the message exceeds 1 MiB."));
+    return true;
+}
+
 void Backend::cancel(const QString &tabId) {
+    if (auto *socket = sockets.value(tabId)) {
+        connectedSockets.remove(tabId);
+        socket->disconnectSocket();
+        emit webSocketState(tabId, QStringLiteral("closing"), {});
+    }
     if (auto *reply = active.value(tabId))
         reply->abort();
 }
 
 bool Backend::send(QVariantMap draft, const QString &tabId) {
-    if (active.contains(tabId))
+    if (active.contains(tabId) || sockets.contains(tabId))
         return false;
     auto d = QJsonObject::fromVariantMap(draft);
     const auto method = str(d, "method");
