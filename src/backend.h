@@ -6,7 +6,10 @@
 #include <QNetworkReply>
 #include <QObject>
 #include <QThreadPool>
+#include <QSet>
 #include <QUrl>
+
+class WebSocket;
 
 class Backend : public QObject {
     Q_OBJECT
@@ -16,6 +19,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString issue READ issue NOTIFY issueChanged)
   public:
     explicit Backend(QString folder = {}, std::unique_ptr<QNetworkAccessManager> transport = {});
+    ~Backend() override;
     QVariantList collections() const { return groups.toVariantList(); }
     bool busy() const { return !active.isEmpty(); }
     QStringList activeRequests() const { return active.keys(); }
@@ -35,6 +39,8 @@ class Backend : public QObject {
     Q_INVOKABLE QVariantMap loadWorkspace() const;
     Q_INVOKABLE void saveWorkspace(QVariantMap workspace, bool flush);
     Q_INVOKABLE bool send(QVariantMap draft, const QString &tabId = {});
+    Q_INVOKABLE bool connectWebSocket(const QVariantMap &draft, const QString &tabId);
+    Q_INVOKABLE bool sendWebSocket(const QString &tabId, const QString &message, bool binary);
     Q_INVOKABLE void cancel(const QString &tabId = {});
     Q_INVOKABLE QString localPath(QUrl file) const { return file.toLocalFile(); }
   signals:
@@ -42,6 +48,8 @@ class Backend : public QObject {
     void busyChanged();
     void issueChanged();
     void received(QVariantMap result);
+    void webSocketState(QString tabId, QString state, QString error);
+    void webSocketMessage(QString tabId, QString kind, QString text);
 
   private:
     bool fail(QString reason);
@@ -52,4 +60,6 @@ class Backend : public QObject {
     std::unique_ptr<QNetworkAccessManager> network;
     QHash<QString, QNetworkReply *> active;
     QThreadPool workspaceWriter;
+    QHash<QString, WebSocket *> sockets;
+    QSet<QString> connectedSockets;
 };

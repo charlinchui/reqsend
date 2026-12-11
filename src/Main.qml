@@ -313,10 +313,32 @@ ApplicationWindow {
         });
         return true;
     }
+    function isWebSocket(url) {
+        return /^wss?:/i.test((url || "").trim());
+    }
+    function connectSocket(key) {
+        const entry = tab(key);
+        if (!entry || backend.activeRequests.includes(key))
+            return;
+        notice = "";
+        activateTab(key);
+        activePane()?.showResult();
+        if (!backend.connectWebSocket(entry.draft, key))
+            updateTab(key, {
+                socketError: backend.issue
+            }, false);
+    }
     function sendRequest(key = activeTabId) {
         const entry = tab(key);
         if (!entry || backend.activeRequests.includes(key))
             return;
+        if (isWebSocket(entry.draft.url)) {
+            if (entry.socketState === "connected")
+                activePane()?.sendSocketMessage();
+            else if (!entry.socketState || entry.socketState === "disconnected")
+                connectSocket(key);
+            return;
+        }
         notice = "";
         activateTab(key);
         activePane()?.showResult();
@@ -375,6 +397,22 @@ ApplicationWindow {
         target: backend
         function onIssueChanged() {
             win.notice = backend.issue;
+        }
+        function onWebSocketState(tabId, state, error) {
+            win.updateTab(tabId, {
+                socketState: state,
+                socketError: error
+            }, false);
+        }
+        function onWebSocketMessage(tabId, kind, value) {
+            const entry = win.tab(tabId);
+            if (entry)
+                win.updateTab(tabId, {
+                    socketLog: (entry.socketLog || []).slice(-99).concat({
+                        kind: kind,
+                        text: value
+                    })
+                }, false);
         }
         function onReceived(value) {
             win.updateTab(value.tabId, {
@@ -944,6 +982,9 @@ ApplicationWindow {
         readonly property bool switchView: compact && height < 360
         readonly property bool responseVisible: !switchView || showResponse
         readonly property var entry: win.tab(tabId)
+        readonly property bool socketMode: win.isWebSocket(entry?.draft.url)
+        readonly property string socketState: entry?.socketState || "disconnected"
+        readonly property bool socketBusy: socketState !== "disconnected"
         readonly property var result: entry?.response || null
         readonly property bool sending: backend.activeRequests.includes(tabId)
         readonly property bool pickingFile: requestForm.pickingFile
@@ -967,6 +1008,14 @@ ApplicationWindow {
         function focusUrl(select) {
             showResponse = false;
             requestForm.focusUrl(select);
+        }
+        function sendSocketMessage() {
+            if (socketState !== "connected" || !entry?.socketInput)
+                return;
+            if (backend.sendWebSocket(tabId, entry.socketInput, !!entry.socketBinary))
+                win.updateTab(tabId, {
+                    socketInput: ""
+                }, false);
         }
         function showResult() {
             if (switchView)
@@ -1032,12 +1081,13 @@ ApplicationWindow {
                 }
                 Btn {
                     visible: pane.switchView
-                    text: pane.showResponse ? qsTr("Request") : qsTr("Response")
+                    text: pane.showResponse ? qsTr("Request") : pane.socketMode ? qsTr("Messages") : qsTr("Response")
                     onClicked: pane.showResponse = !pane.showResponse
                 }
                 Btn {
-                    visible: pane.switchView && pane.showResponse && pane.sending
-                    text: qsTr("Cancel")
+                    visible: pane.switchView && pane.showResponse && (pane.sending || pane.socketBusy)
+                    enabled: pane.socketState !== "closing"
+                    text: pane.socketState === "connected" ? qsTr("Disconnect") : qsTr("Cancel")
                     onClicked: backend.cancel(pane.tabId)
                 }
                 Btn {
@@ -1059,6 +1109,7 @@ ApplicationWindow {
                 viewKey: pane.tabId
                 compact: pane.compact
                 sending: pane.sending
+                socketState: pane.socketState
                 onCancelRequested: backend.cancel(pane.tabId)
                 onActivated: win.activateTab(pane.tabId)
                 canSend: true
@@ -1077,12 +1128,13 @@ ApplicationWindow {
                         section: section
                     })
                 onSendRequested: win.sendRequest(pane.tabId)
+                onConnectRequested: win.connectSocket(pane.tabId)
             }
             Rule {
                 visible: !pane.switchView
             }
             RowLayout {
-                visible: pane.responseVisible
+                visible: pane.responseVisible && !pane.socketMode
                 Layout.topMargin: pane.compact ? 2 : 6
                 Caption {
                     text: qsTr("Response")
@@ -1105,7 +1157,7 @@ ApplicationWindow {
                 }
             }
             RowLayout {
-                visible: pane.responseVisible && !!pane.result
+                visible: pane.responseVisible && !pane.socketMode && !!pane.result
                 Tab {
                     text: qsTr("Body")
                     chosen: pane.responseTab === 0
@@ -1123,7 +1175,7 @@ ApplicationWindow {
                 }
             }
             Rectangle {
-                visible: pane.responseVisible
+                visible: pane.responseVisible && !pane.socketMode
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.preferredHeight: 175
@@ -1161,6 +1213,104 @@ ApplicationWindow {
                         wrapMode: TextEdit.WrapAnywhere
                         textFormat: TextEdit.PlainText
                         text: !visible || !pane.result ? "" : pane.responseTab === 1 ? pane.result.headers : [pane.result.error, pane.result.body].filter(Boolean).join("\n\n") || qsTr("Empty response body")
+                    }
+                }
+            }
+            ColumnLayout {
+                visible: pane.responseVisible && pane.socketMode
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredHeight: 230
+                Layout.minimumHeight: 90
+                spacing: 5
+                RowLayout {
+                    Layout.fillWidth: true
+                    Caption {
+                        text: qsTr("Messages")
+                        font.weight: Font.DemiBold
+                        Layout.fillWidth: true
+                    }
+                    Caption {
+                        text: pane.socketState === "connected" ? qsTr("Connected") : pane.socketState === "connecting" ? qsTr("Connecting…") : pane.socketState === "closing" ? qsTr("Disconnecting…") : qsTr("Disconnected")
+                        color: pane.socketState === "connected" ? (theme.colors.green || win.ink) : win.subdued
+                    }
+                }
+                Caption {
+                    visible: !!pane.entry?.socketError
+                    text: pane.entry?.socketError || ""
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumHeight: 34
+                    color: win.panel
+                    radius: 5
+                    border.color: win.line
+                    ListView {
+                        id: socketLog
+                        readonly property var entries: pane.entry?.socketLog || []
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        clip: true
+                        spacing: 5
+                        model: entries.length
+                        onEntriesChanged: if (visible)
+                            Qt.callLater(positionViewAtEnd)
+                        delegate: Column {
+                            required property int index
+                            readonly property var entry: socketLog.entries[index]
+                            width: socketLog.width
+                            Caption {
+                                text: parent.entry?.kind === "sent" ? qsTr("Sent") : parent.entry?.kind === "binary" ? qsTr("Received · binary") : qsTr("Received")
+                                color: win.subdued
+                                font.pixelSize: 11
+                            }
+                            Caption {
+                                width: parent.width
+                                text: parent.entry?.text || ""
+                                font.family: win.mono
+                                font.pixelSize: 12
+                                wrapMode: Text.WrapAnywhere
+                            }
+                        }
+                    }
+                    Caption {
+                        anchors.centerIn: parent
+                        visible: socketLog.count === 0
+                        text: qsTr("No messages yet")
+                        color: win.subdued
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Choice {
+                        model: [qsTr("Text"), qsTr("Hex")]
+                        implicitHeight: 36
+                        currentIndex: pane.entry?.socketBinary ? 1 : 0
+                        onActivated: win.updateTab(pane.tabId, {
+                            socketBinary: currentIndex === 1
+                        }, false)
+                    }
+                    Entry {
+                        id: messageBox
+                        objectName: "webSocketMessage"
+                        Layout.fillWidth: true
+                        implicitHeight: 36
+                        hint: pane.entry?.socketBinary ? qsTr("Hexadecimal message") : qsTr("Message")
+                        text: pane.entry?.socketInput || ""
+                        onTextEdited: win.updateTab(pane.tabId, {
+                            socketInput: text
+                        }, false)
+                        onAccepted: pane.sendSocketMessage()
+                    }
+                    Btn {
+                        text: qsTr("Send")
+                        enabled: pane.socketState === "connected" && messageBox.length > 0
+                        onClicked: pane.sendSocketMessage()
                     }
                 }
             }
@@ -1203,9 +1353,15 @@ ApplicationWindow {
         property bool canSend: false
         property bool compact: false
         property bool sending: false
+        property string socketState: "disconnected"
+        readonly property bool webSocket: win.isWebSocket(url)
+        readonly property bool socketBusy: socketState !== "disconnected"
+        onWebSocketChanged: if (webSocket && section === 2)
+            section = 0
         property string viewKey: ""
         signal activated
         signal cancelRequested
+        signal connectRequested
         property string filePath: ""
         property string bodyText: ""
         property int fileRow: -1
@@ -1240,7 +1396,7 @@ ApplicationWindow {
             fill(headers, d.headers);
             fill(forms, d.form);
             fill(parts, d.multipart);
-            section = selectedSection;
+            section = webSocket && selectedSection === 2 ? 0 : selectedSection;
             loading = false;
         }
         function rows(model, query = false) {
@@ -1292,7 +1448,7 @@ ApplicationWindow {
         }
         function draft() {
             return {
-                method: verb.editText.trim(),
+                method: webSocket ? "GET" : verb.editText.trim(),
                 url: urlField.text.trim(),
                 headers: rows(headers),
                 mode: mode.currentText,
@@ -1332,6 +1488,8 @@ ApplicationWindow {
             spacing: 6
             Choice {
                 id: verb
+                objectName: "httpMethod"
+                visible: !form.webSocket
                 Layout.preferredWidth: 118
                 implicitHeight: 42
                 editable: true
@@ -1341,29 +1499,50 @@ ApplicationWindow {
                 font.bold: true
                 onEditTextChanged: form.changed()
             }
+            Caption {
+                visible: form.webSocket
+                text: "WebSocket"
+                color: theme.accent
+            }
             Entry {
                 id: urlField
+                readOnly: form.socketBusy
                 objectName: !form.canSend ? "createUrlField" : form.viewKey === win.activeTabId ? "urlField" : "url-" + form.viewKey
                 Layout.fillWidth: true
                 implicitHeight: 42
                 font.family: win.mono
-                hint: qsTr("https://api.example.com/resource")
+                hint: form.webSocket ? qsTr("wss://api.example.com/socket") : qsTr("https://api.example.com/resource")
                 onTextEdited: {
                     form.fill(params, backend.queryParameters(text));
                     form.changed();
                 }
                 onActiveFocusChanged: if (activeFocus && form.canSend)
                     form.activated()
-                onAccepted: if (form.canSend && !form.sending)
-                    form.sendRequested()
+                onAccepted: {
+                    if (form.canSend && !form.sending && !form.socketBusy) {
+                        if (form.webSocket)
+                            form.connectRequested();
+                        else
+                            form.sendRequested();
+                    }
+                }
             }
             Btn {
                 visible: form.canSend
-                text: form.sending ? qsTr("Cancel") : qsTr("Send")
+                text: form.socketState === "connected" ? qsTr("Disconnect") : form.sending || form.socketBusy ? qsTr("Cancel") : form.webSocket ? qsTr("Connect") : qsTr("Send")
+                enabled: form.socketState !== "closing" && !(form.webSocket && form.sending)
+                objectName: "requestAction"
                 primary: true
                 implicitHeight: 42
-                implicitWidth: 88
-                onClicked: form.sending ? form.cancelRequested() : form.sendRequested()
+                implicitWidth: form.webSocket ? 110 : 88
+                onClicked: {
+                    if (form.sending || form.socketBusy)
+                        form.cancelRequested();
+                    else if (form.webSocket)
+                        form.connectRequested();
+                    else
+                        form.sendRequested();
+                }
             }
         }
         RowLayout {
@@ -1376,6 +1555,7 @@ ApplicationWindow {
                     required property string modelData
                     objectName: "requestEditorTab-" + index
                     text: modelData
+                    visible: index !== 2 || !form.webSocket
                     chosen: form.section === index
                     onClicked: form.section = index
                 }
@@ -1406,6 +1586,7 @@ ApplicationWindow {
             readonly property bool pairMode: form.section < 2 || ["Form", "Multipart"].includes(mode.currentText)
             ColumnLayout {
                 id: grid
+                enabled: !form.socketBusy
                 anchors.fill: parent
                 visible: editor.pairMode
                 spacing: 4

@@ -1,3 +1,4 @@
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -331,6 +332,71 @@ private slots:
             sources.insert(responses.at(i).first().toMap()["tabId"].toString());
         QCOMPARE(sources, (QSet<QString>{"first", "second"}));
         QVERIFY(!client.busy());
+    }
+
+    void webSocketRoundTrip() {
+        QTemporaryDir directory;
+        Backend client(directory.path());
+        QTcpServer server;
+        QVERIFY2(server.listen(QHostAddress::LocalHost), qPrintable(server.errorString()));
+        QSignalSpy state(&client, &Backend::webSocketState);
+        QSignalSpy messages(&client, &Backend::webSocketMessage);
+        const auto url = QStringLiteral("ws://127.0.0.1:%1/chat").arg(server.serverPort());
+        QVERIFY(client.connectWebSocket({{"url", url}}, "chat"));
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *peer = server.nextPendingConnection();
+        QByteArray incoming;
+        connect(peer, &QTcpSocket::readyRead, this, [&] { incoming += peer->readAll(); });
+        incoming += peer->readAll();
+        QTRY_VERIFY(incoming.contains("\r\n\r\n"));
+        QVERIFY(incoming.startsWith("GET /chat HTTP/1.1"));
+        QByteArray key;
+        for (auto line : incoming.split('\n')) {
+            if (line.toLower().startsWith("sec-websocket-key:"))
+                key = line.mid(qstrlen("sec-websocket-key:")).trimmed();
+        }
+        QVERIFY(!key.isEmpty());
+        const auto accept = QCryptographicHash::hash(
+            key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", QCryptographicHash::Sha1).toBase64();
+        peer->write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n");
+        QTRY_COMPARE(state.size(), 2);
+        QCOMPARE(state.last()[1].toString(), "connected");
+
+        peer->write(QByteArray::fromHex("0102686580036c6c6f820200ff"));
+        QTRY_COMPARE(messages.size(), 2);
+        QCOMPARE(messages[0][2].toString(), "hello");
+        QCOMPARE(messages[1][1].toString(), "binary");
+        QCOMPARE(messages[1][2].toString(), "00 ff");
+        incoming.clear();
+        QVERIFY(client.sendWebSocket("chat", "ping", false));
+        QVERIFY(!client.sendWebSocket("chat", "invalid hex", true));
+        QVERIFY(client.sendWebSocket("chat", "00 ff", true));
+        QTRY_VERIFY(incoming.size() >= 18);
+        QCOMPARE(quint8(incoming[0]), 0x81);
+        QCOMPARE(quint8(incoming[1]), 0x84);
+        QByteArray decoded;
+        for (int i = 0; i < 4; ++i)
+            decoded += char(incoming[6+i] ^ incoming[2+i]);
+        QCOMPARE(decoded, "ping");
+        QCOMPARE(quint8(incoming[10]), 0x82);
+        QCOMPARE(quint8(incoming[11]), 0x82);
+        QCOMPARE(quint8(incoming[16] ^ incoming[12]), 0x00);
+        QCOMPARE(quint8(incoming[17] ^ incoming[13]), 0xff);
+        client.cancel("chat");
+        QTRY_COMPARE(state.last()[1].toString(), "disconnected");
+    }
+
+    void rejectsInvalidWebSocketRequests() {
+        QTemporaryDir directory;
+        Backend client(directory.path());
+        QSignalSpy states(&client, &Backend::webSocketState);
+        QVERIFY(!client.connectWebSocket({{"url", "https://example.test"}}, "chat"));
+        QVERIFY(!client.connectWebSocket({{"url", "ws://"}}, "chat"));
+        QVERIFY(!client.connectWebSocket({{"url", "ws://example.test"},
+            {"headers", QVariantList{QVariantMap{{"key", "Bad Header"}, {"value", "value"}}}}}, "chat"));
+        QVERIFY(!client.sendWebSocket("chat", "hello", false));
+        QVERIFY(states.isEmpty());
     }
 
     void httpRoundTrip() {
@@ -752,6 +818,7 @@ private slots:
         QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
         QCOMPARE(backend.collections().first().toMap()["requests"].toList().last().toMap()["body"].toString(),
                  content);
+        waitForLayout();
         clickItem("request-" + firstRequestId, Qt::LeftButton);
         QTRY_COMPARE(window->property("reqId").toString(), firstRequestId);
         clickItem("request-" + requestId, Qt::LeftButton);
@@ -797,6 +864,20 @@ private slots:
         QVERIFY(!addPane->isEnabled());
         QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
         QTRY_COMPARE(window->property("tabs").toList().size(), 4);
+        QVERIFY(QMetaObject::invokeMethod(window, "activateTab",
+                 Q_ARG(QVariant, openTabs.last().toMap()["key"])));
+        QTest::keyClick(window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(window->property("tabs").toList().size(), 5);
+        auto *socketUrl = item(window->contentItem(), "urlField");
+        QVERIFY(socketUrl);
+        QTRY_VERIFY(socketUrl->hasActiveFocus());
+        for (auto ch : QString("ws://")) QTest::keyClick(window, ch.toLatin1());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(window->property("notice").toString().contains("wss://"));
+        const auto socketTab = window->property("tabs").toList().last().toMap();
+        QCOMPARE(socketTab["socketError"].toString(), backend.issue());
+        const QVariant socketKey = socketTab["key"];
+        QVERIFY(QMetaObject::invokeMethod(window, "removeTab", Q_ARG(QVariant, socketKey)));
         QVERIFY(QMetaObject::invokeMethod(window, "activateTab",
                  Q_ARG(QVariant, openTabs.last().toMap()["key"])));
         const auto activeBeforeClose = window->property("activeTabId").toString();
