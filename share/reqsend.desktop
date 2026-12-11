@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Reqsend
+Comment=Send HTTP requests and organize collections
+Exec=reqsend
+Icon=reqsend
+Terminal=false
+Categories=Development;Network;
+StartupWMClass=reqsend
